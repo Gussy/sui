@@ -1,4 +1,5 @@
 use libsui::{utils, Elf, Macho, PortableExecutable};
+use std::fs::File;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 
@@ -189,6 +190,79 @@ test_pe! {
     test_pe_1024: 1024,
     test_pe_1024_1024: 1024 * 1024,
     test_pe_1024_1024_5 : 1024 * 1024 * 5,
+}
+
+#[test]
+fn test_pe_single_resource() {
+    let _lock = PROCESS_LOCK.lock().unwrap();
+
+    let input = std::fs::read("tests/exec_pe64_single").unwrap();
+    let output_path = std::env::temp_dir().join("exec_pe64_single_out");
+
+    let data = "test".as_bytes().to_vec();
+    let mut output_file = File::create(&output_path).unwrap();
+
+    PortableExecutable::from(&input)
+        .unwrap()
+        .write_resource("test", data)
+        .unwrap()
+        .build(&mut output_file)
+        .unwrap();
+    drop(output_file);
+
+    // check that executing the output file produces the expected output and doesn't panic
+    let output = std::process::Command::new(&output_path).output().unwrap();
+    assert!(output.status.success());
+}
+
+#[test]
+fn test_pe_multi_resource_good() {
+    let _lock = PROCESS_LOCK.lock().unwrap();
+
+    let input = std::fs::read("tests/exec_pe64_multi").unwrap();
+    let output_path = std::env::temp_dir().join("exec_pe64_multi_out");
+
+    let data = "test".as_bytes().to_vec();
+    let mut output_file = File::create(&output_path).unwrap();
+
+    PortableExecutable::from(&input)
+        .unwrap()
+        .write_resource("__SUI", data.clone())
+        .unwrap()
+        .write_resource("__SUI_123", data)
+        .unwrap()
+        .build(&mut output_file)
+        .unwrap();
+    drop(output_file);
+
+    // check that executing the output file produces the expected output and doesn't panic
+    let output = std::process::Command::new(&output_path).output().unwrap();
+    assert!(output.status.success());
+}
+
+#[test]
+fn test_pe_multi_resource_bad() {
+    let _lock = PROCESS_LOCK.lock().unwrap();
+
+    let input = std::fs::read("tests/exec_pe64_multi").unwrap();
+    let output_path = std::env::temp_dir().join("exec_pe64_multi_out");
+
+    let data = "test".as_bytes().to_vec();
+    let mut output_file = File::create(&output_path).unwrap();
+
+    PortableExecutable::from(&input)
+        .unwrap()
+        .write_resource("__SUI_123", data.clone())
+        .unwrap()
+        .write_resource("__SUI", data)
+        .unwrap()
+        .build(&mut output_file)
+        .unwrap();
+    drop(output_file);
+
+    // check that executing the output file produces the expected output and doesn't panic
+    let output = std::process::Command::new(&output_path).output().unwrap();
+    assert!(output.status.success());
 }
 
 #[test]

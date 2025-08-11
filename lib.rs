@@ -46,7 +46,7 @@
 
 use core::mem::size_of;
 use editpe::{
-    constants::{CODE_PAGE_ID_EN_US, RT_GROUP_ICON, RT_ICON, RT_RCDATA},
+    constants::{CODE_PAGE_ID_EN_US, RT_GROUP_ICON, RT_RCDATA},
     types::{IconDirectory, IconDirectoryEntry},
     ResourceData, ResourceEntry, ResourceEntryName, ResourceTable,
 };
@@ -95,6 +95,7 @@ pub struct PortableExecutable<'a> {
     image: editpe::Image<'a>,
     resource_dir: editpe::ResourceDirectory,
     icons: Vec<IconDirectoryEntry>,
+    resource_count: u32,
 }
 
 impl<'a> PortableExecutable<'a> {
@@ -105,11 +106,17 @@ impl<'a> PortableExecutable<'a> {
                 .map_err(|_| Error::InvalidObject("Failed to parse PE"))?,
             resource_dir: editpe::ResourceDirectory::default(),
             icons: Vec::new(),
+            resource_count: 0,
         })
     }
 
     /// Write a resource to the PE file
     pub fn write_resource(mut self, name: &str, sectdata: Vec<u8>) -> Result<Self, Error> {
+        if sectdata.is_empty() {
+            return Err(Error::InvalidObject("Empty section data"));
+        }
+
+        // Type Directory (RT_RCDATA)
         let root = self.resource_dir.root_mut();
         if root.get(ResourceEntryName::ID(RT_RCDATA as u32)).is_none() {
             root.insert(
@@ -117,6 +124,8 @@ impl<'a> PortableExecutable<'a> {
                 ResourceEntry::Table(ResourceTable::default()),
             );
         }
+
+        //Name/ID Directory
         let rc_table = match root
             .get_mut(ResourceEntryName::ID(RT_RCDATA as u32))
             .unwrap()
@@ -132,8 +141,27 @@ impl<'a> PortableExecutable<'a> {
             ResourceEntry::Table(ResourceTable::default()),
         );
 
+        // // Language Directory
+        // let rc_table = match rc_table
+        //     .get_mut(editpe::ResourceEntryName::from_string(name.clone()))
+        //     .unwrap()
+        // {
+        //     ResourceEntry::Table(table) => table,
+        //     ResourceEntry::Data(_) => {
+        //         return Err(Error::InvalidObject("Resource entry is not a table"));
+        //     }
+        // };
+
+        // // Insert the language directory
+        // let language_id = 0; // Neutral language
+        // rc_table.insert(
+        //     ResourceEntryName::ID(language_id),
+        //     ResourceEntry::Table(ResourceTable::default()),
+        // );
+
+        // Resource Data
         let rc_table = match rc_table
-            .get_mut(editpe::ResourceEntryName::from_string(name))
+            .get_mut(ResourceEntryName::from_string(name))
             .unwrap()
         {
             ResourceEntry::Table(table) => table,
@@ -141,64 +169,54 @@ impl<'a> PortableExecutable<'a> {
                 return Err(Error::InvalidObject("Resource entry is not a table"));
             }
         };
+
+        // Create the resource data and insert it into the language directory
         let mut entry = editpe::ResourceData::default();
         entry.set_data(sectdata);
 
-        rc_table.insert(ResourceEntryName::ID(0), ResourceEntry::Data(entry));
+        rc_table.insert(
+            ResourceEntryName::ID(self.resource_count),
+            ResourceEntry::Data(entry),
+        );
+
+        self.resource_count += 1;
+
+        Ok(self)
+    }
+
+    /// Write a resource to the PE file
+    pub fn write_manifest(mut self, manifest: &str) -> Result<Self, Error> {
+        self.resource_dir
+            .set_manifest(manifest)
+            .map_err(|_| Error::InvalidObject("Failed to set manifest"))?;
 
         Ok(self)
     }
 
     /// Set the icon of the executable.
     pub fn set_icon<T: AsRef<[u8]>>(mut self, icon: T) -> Result<Self, Error> {
-        let root = self.resource_dir.root_mut();
-        let icon = icon.as_ref();
+        self.resource_dir
+            .set_icon(icon)
+            .map_err(|_| Error::InvalidObject("Failed to set icon"))?;
 
-        // find the main icon table
-        if root.get(ResourceEntryName::ID(RT_ICON as u32)).is_none() {
-            root.insert(
-                ResourceEntryName::ID(RT_ICON as u32),
-                ResourceEntry::Table(ResourceTable::default()),
-            );
-        }
-        let icon_table = match root.get_mut(ResourceEntryName::ID(RT_ICON as u32)).unwrap() {
-            ResourceEntry::Table(table) => table,
-            ResourceEntry::Data(_) => {
-                return Err(Error::InvalidObject("icon table is not a table"));
+        self.icons = Vec::new();
+
+        // Retrieve the icon data from the resource directory
+        if let Some(icon_data) = self
+            .resource_dir
+            .get_icon()
+            .map_err(|_| Error::InvalidObject("Failed to get icon data"))?
+        {
+            // Extract the icon entries from the binary data
+            let mut offset = 6; // Assuming the first 6 bytes are header information
+
+            while offset + std::mem::size_of::<IconDirectoryEntry>() <= icon_data.len() {
+                if let Some(entry) = IconDirectoryEntry::read_from(&icon_data[offset..]) {
+                    self.icons.push(entry);
+                }
+                offset += std::mem::size_of::<IconDirectoryEntry>();
             }
-        };
-
-        // find the first free icon id
-        let first_free_icon_id = icon_table
-            .entries()
-            .into_iter()
-            .filter_map(|k| match k {
-                ResourceEntryName::ID(id) => Some(id),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(&0)
-            + 1;
-
-        // add the icon to the icon table
-        let mut icon_directory_entries = Vec::new();
-
-        let id = first_free_icon_id;
-        let mut inner_table = ResourceTable::default();
-        let data = {
-            let mut entry = IconDirectoryEntry::read_from_prefix(&icon[6..20]).unwrap();
-            entry.id = id as u16;
-            icon_directory_entries.push(entry);
-            icon[22..].to_owned()
-        };
-
-        let mut resource_data = ResourceData::default();
-        resource_data.set_codepage(CODE_PAGE_ID_EN_US as u32);
-        resource_data.set_data(data);
-
-        inner_table.insert(ResourceEntryName::ID(0), ResourceEntry::Data(resource_data));
-        icon_table.insert(ResourceEntryName::ID(id), ResourceEntry::Table(inner_table));
-        self.icons = icon_directory_entries;
+        }
 
         Ok(self)
     }
@@ -255,6 +273,7 @@ impl<'a> PortableExecutable<'a> {
             );
         }
 
+        // self.image.set_subsystem(2);
         self.image
             .set_resource_directory(self.resource_dir)
             .map_err(|_| Error::InternalError)?;
@@ -267,36 +286,113 @@ impl<'a> PortableExecutable<'a> {
 
 #[cfg(target_os = "windows")]
 mod pe {
-    use std::ffi::CString;
-    use windows_sys::Win32::System::LibraryLoader::{
-        FindResourceA, LoadResource, LockResource, SizeofResource,
+    use editpe::constants::RT_RCDATA;
+    use std::ffi::c_void;
+    // use windows_sys::Win32::Foundation::HMODULE;
+    use windows_sys::{
+        core::PCWSTR,
+        Win32::System::LibraryLoader::{
+            EnumResourceNamesW, FindResourceW, GetModuleHandleW, LoadResource, LockResource,
+            SizeofResource,
+        },
     };
 
-    pub fn find_section(section_name: &str) -> Option<&[u8]> {
-        let Ok(section_name) = CString::new(section_name) else {
-            return None;
+    unsafe extern "system" fn enum_names_proc(
+        _h_module: *mut c_void,
+        _lptype: PCWSTR,
+        lpname: PCWSTR,
+        _lparam: isize,
+    ) -> i32 {
+        // If the resource name is an ID, convert it to a u16
+        let resource_name = if (lpname as usize) & 0xFFFF0000 == 0 {
+            // Predefined resource name (ID)
+            format!("{}", lpname as u16)
+        } else {
+            // Custom resource name (wide string)
+            let mut len = 0;
+            let mut ptr = lpname;
+            while *ptr != 0 {
+                len += 1;
+                ptr = ptr.offset(1);
+            }
+            println!("Resource name length: {}", len);
+            let slice = std::slice::from_raw_parts(lpname, len);
+            String::from_utf16_lossy(slice)
         };
 
+        // print resource_name Bytes
+        // let mut ptr = lpname;
+        // while *ptr != 0 {
+        //     print!("{:02X} ", *ptr);
+        //     ptr = ptr.offset(1);
+        // }
+        // println!();
+
+        println!("Found resource name: {}", resource_name);
+
+        1
+    }
+
+    pub fn find_section(section_name: &str) -> Option<&[u8]> {
+        let section_name = section_name.to_uppercase();
+        // let Ok(section_name) = CString::new(section_name) else {
+        //     eprintln!("Failed to convert section name to CString");
+        //     return None;
+        // };
+        // println!("Section name: {}", section_name.to_str().unwrap());
+
+        // let entry_name = ResourceEntryName::from_string(section_name);
+
+        println!("Section name: {}", section_name);
+
+        let mut utf16: Vec<u16> = section_name.encode_utf16().collect();
+        utf16.push(0);
+
         unsafe {
-            let resource_handle = FindResourceA(0, section_name.as_ptr() as _, 10 as *const _);
-            if resource_handle == 0 {
+            let mut ptr = utf16.as_ptr();
+            while *ptr != 0 {
+                print!("{:02X} ", *ptr);
+                ptr = ptr.offset(1);
+            }
+            println!();
+
+            // Get the handle to the current executable module
+            let h_module = GetModuleHandleW(std::ptr::null());
+            if h_module.is_null() {
+                eprintln!("Failed to get module handle");
                 return None;
             }
 
-            let resource_data = LoadResource(0, resource_handle);
-            if resource_data == 0 {
+            // Enumerate resource names for the desired type
+            EnumResourceNamesW(h_module, RT_RCDATA as PCWSTR, Some(enum_names_proc), 0);
+
+            let h_res = FindResourceW(h_module, utf16.as_ptr(), RT_RCDATA as PCWSTR);
+            if h_res.is_null() {
+                eprintln!("Failed to find resource");
                 return None;
             }
 
-            let resource_size = SizeofResource(0, resource_handle);
-            if resource_size == 0 {
+            let h_res_load = LoadResource(h_module, h_res);
+            if h_res_load.is_null() {
+                eprintln!("Failed to load resource");
                 return None;
             }
 
-            let resource_ptr = LockResource(resource_data);
+            let lp_res_lock = LockResource(h_res_load);
+            if lp_res_lock.is_null() {
+                eprintln!("Failed to lock resource");
+                return None;
+            }
+
+            let dw_size = SizeofResource(h_module, h_res);
+            if dw_size == 0 {
+                eprintln!("Failed to get resource size");
+                return None;
+            }
+
             Some(std::slice::from_raw_parts(
-                resource_ptr as *const u8,
-                resource_size as usize,
+                lp_res_lock as *const u8,
+                dw_size as usize,
             ))
         }
     }
